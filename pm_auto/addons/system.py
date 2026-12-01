@@ -21,6 +21,8 @@ from sf_rpi_status import \
 import time
 import asyncio
 
+from .system_diagnostics import collect_system_diagnostics
+
 class SystemAddon(Addon):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -32,6 +34,7 @@ class SystemAddon(Addon):
         # A list of last disk keys, for knowing which disk is gone,
         # and need to be removed from data
         self.disk_keys = []
+        self.diagnostic_keys = set()
 
     @log_error
     def fetch_ip_data(self):
@@ -106,6 +109,20 @@ class SystemAddon(Addon):
         self.event.publish('data_changed', data)
 
     @log_error
+    def task_diagnostics(self):
+        data = collect_system_diagnostics(self.log)
+
+        keys = set(data)
+        delete_keys = list(self.diagnostic_keys - keys)
+
+        self.event.publish(
+            'data_changed',
+            data,
+            delete_keys=delete_keys,
+        )
+        self.diagnostic_keys = keys
+
+    @log_error
     def task_3s(self):
         data = {}
         self.event.publish('data_changed', data)
@@ -144,6 +161,7 @@ class SystemAddon(Addon):
         await self.tasks.run_once(self.task_once, 1)
         await self.tasks.run_periodically(self.task_1s, 1)
         await self.tasks.run_periodically(self.task_5s, 5)
+        await self.tasks.run_periodically(self.task_diagnostics, 5)
         while self.running:
             await asyncio.sleep(1)
 
