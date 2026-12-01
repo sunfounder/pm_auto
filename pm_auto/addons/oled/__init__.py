@@ -18,6 +18,7 @@ def get_available_pages(peripherals):
 
 class OLEDAddon(Addon):
     REFRESH_INTERVAL = 1 # seconds, how often to refresh the display
+    IP_REQUEST_INTERVAL = 5 # seconds, how often a page that needs the ip list asks for it again
     MIN_SLEEP_TIMEOUT = 0 # 5s, minimum sleep timeout
     MAX_SLEEP_TIMEOUT = 3600 # 3600s, 10min, maximum sleep timeout
 
@@ -54,6 +55,7 @@ class OLEDAddon(Addon):
         self._power_off_start = 0
         self.is_wake_page_next = False
         self.is_page_prev = False
+        self.last_ip_request = 0
         self.data = {}
 
         self.event.subscribe("oled_wake_page_next", self.wake_page_next)
@@ -255,10 +257,19 @@ class OLEDAddon(Addon):
                     self.wake_start_time = time.time()
                 self.is_page_prev = False
 
-            if self.wake_flag and self.last_page_index != self.page_index:
+            if self.wake_flag:
                 page = self.pages[self.page_index]
                 if hasattr(page, 'needs_ip') and page.needs_ip:
-                    self.event.publish('request_ips')
+                    # Ask again while the page stays visible: the network can
+                    # come up after this service started, or go down and come
+                    # back, and the page used to refresh its data only once per
+                    # page switch - which left it showing DISCONNECTED until
+                    # the user flipped away and back.
+                    if (self.last_page_index != self.page_index
+                            or time.time() - self.last_ip_request > self.IP_REQUEST_INTERVAL):
+                        self.last_ip_request = time.time()
+                        self.log.debug("Requesting ip list for the current page")
+                        self.event.publish('request_ips')
 
             if self.wake_flag:
                 if self.last_page_index != self.page_index or time.time() - last_refresh_time > self.REFRESH_INTERVAL:
