@@ -79,6 +79,8 @@ class PiPower5Addon(Addon):
     def _sync_hardware_to_config(self):
         """Read current hardware values and publish any differences as config patches.
         This handles the case where CLI (pipower5) changed values directly in hardware."""
+        if getattr(self, '_applying', False):
+            return
         try:
             hw_shutdown = self.pipower5.read_shutdown_percentage()
             cfg_shutdown = self._config.get('shutdown_percentage')
@@ -134,15 +136,23 @@ class PiPower5Addon(Addon):
             config = {}
         cfg = config
 
-        if 'shutdown_percentage' in cfg:
-            val = cfg['shutdown_percentage']
-            self.pipower5.write_shutdown_percentage(val)
-            patch['shutdown_percentage'] = val
+        self._applying = True
+        try:
+            if 'shutdown_percentage' in cfg:
+                val = cfg['shutdown_percentage']
+                # Only touch the hardware when it actually differs: a value set
+                # from the pipower5 CLI must not be overwritten by a stale config.
+                if self.pipower5.read_shutdown_percentage() != val:
+                    self.pipower5.write_shutdown_percentage(val)
+                patch['shutdown_percentage'] = val
 
-        if 'pipower5_buzzer_volume' in cfg:
-            val = cfg['pipower5_buzzer_volume']
-            self.pipower5.set_buzzer_volume(val)
-            patch['pipower5_buzzer_volume'] = val
+            if 'pipower5_buzzer_volume' in cfg:
+                val = cfg['pipower5_buzzer_volume']
+                if self.pipower5.read_buzzer_volume() != val:
+                    self.pipower5.set_buzzer_volume(val)
+                patch['pipower5_buzzer_volume'] = val
+        finally:
+            self._applying = False
 
         for key in self.EMAIL_KEYS + ('pipower5_buzz_on', 'pipower5_buzz_sequence'):
             if key in cfg:
@@ -244,6 +254,13 @@ class PiPower5Addon(Addon):
                     self.publish_data()
                 except Exception as e:
                     self.log.error(f'PiPower5 publish error: {e}')
+                # Pick up values changed directly through the pipower5 CLI
+                # (sysfs write) so the dashboard does not keep showing stale
+                # settings and a later config write does not revert them.
+                try:
+                    self._sync_hardware_to_config()
+                except Exception as e:
+                    self.log.debug(f'Hardware sync skipped: {e}')
                 last_data = now
             await asyncio.sleep(self.BUTTON_POLL_INTERVAL)
 
