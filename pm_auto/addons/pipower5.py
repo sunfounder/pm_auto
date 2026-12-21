@@ -50,7 +50,14 @@ class PiPower5Addon(Addon):
 
         self._last_button_state = None
         self._last_shutdown_request = None
-        self._was_input_plugged_in = self.pipower5.read_is_input_plugged_in()
+        # udev may not have widened the sysfs permissions yet (the driver can be
+        # probed before 99-pipower5.rules runs). Do not fail the whole addon here:
+        # the main loop retries the reads every second.
+        try:
+            self._was_input_plugged_in = self.pipower5.read_is_input_plugged_in()
+        except Exception as e:
+            self.log.warning(f'PiPower5 sysfs not readable yet: {e}')
+            self._was_input_plugged_in = None
         self._is_ready = True
 
     def _sync_email_from_cli(self):
