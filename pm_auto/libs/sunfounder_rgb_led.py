@@ -51,10 +51,23 @@ class SunFounderRGBLED():
         self.style = 'solid'
         self.i2c = I2C(self.ADDRESS)
 
+    def _write_byte_retry(self, reg, value, attempts=5):
+        """Write one register, retrying while the LED controller is busy."""
+        import time
+        import random
+        for attempt in range(attempts):
+            try:
+                self.i2c.write_byte_data(reg, value)
+                return
+            except OSError:
+                if attempt == attempts - 1:
+                    raise
+                time.sleep(0.01 + random.uniform(0, 0.005))
+
     def set_mode(self, mode: (Mode, str)):
         if isinstance(mode, str):
             mode = self.Mode[mode.upper()]
-        self.i2c.write_byte_data(self.Register.MODE.value, mode.value)
+        self._write_byte_retry(self.Register.MODE.value, mode.value)
 
     def set_enable(self, enable: bool):
         self.enable = enable
@@ -74,7 +87,7 @@ class SunFounderRGBLED():
         if num < 0:
             num = 0
         self.led_count = num
-        self.i2c.write_byte_data(self.Register.NUM.value, num)
+        self._write_byte_retry(self.Register.NUM.value, num)
 
     def set_color(self, color: (tuple, str, list)):
         if isinstance(color, str):

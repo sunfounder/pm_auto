@@ -63,3 +63,13 @@ SunFounder is a company focused on STEAM education with products like open sourc
 
 - Website: [www.sunfounder.com](https://www.sunfounder.com)
 - Email: service@sunfounder.com
+
+## Troubleshooting
+
+### RGB LEDs dark after the first boot
+
+The CH32V003 RGB LED controller can still be busy with its own LED refresh when
+the service applies the state at boot; the I2C write then fails with EREMOTEIO
+and the LEDs stay dark until `rgb_enable` is toggled. `set_mode` and `set_num`
+now retry a busy register write, and `_start` applies the whole state again a
+few times before giving up.
