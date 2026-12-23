@@ -49,7 +49,14 @@ class PiPower5Addon(Addon):
         self._apply_buzz_on()
 
         self._last_button_state = None
-        self._last_shutdown_request = None
+        # Baseline the MCU's current shutdown_request: a request left over from
+        # the previous shutdown must not be replayed as a new one (with the
+        # Default-ON jumper, power re-applied -> boot -> immediate shutdown).
+        try:
+            self._last_shutdown_request = self.pipower5.read_shutdown_request()
+        except Exception as e:
+            self.log.warning(f'PiPower5 shutdown_request not readable yet: {e}')
+            self._last_shutdown_request = None
         self._was_input_plugged_in = self.pipower5.read_is_input_plugged_in()
         self._is_ready = True
 
