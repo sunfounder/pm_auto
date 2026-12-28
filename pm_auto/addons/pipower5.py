@@ -1,6 +1,12 @@
 from pm_auto.libs.utils import log_error
 from pm_auto.libs.addon import Addon
+from pm_auto.libs.pipower5_events import (
+    event_email_name, new_event_messages, parse_event_log)
 import asyncio
+import os
+import queue
+import threading
+import time
 
 class PiPower5Addon(Addon):
     LOOP_INTERVAL = 1
@@ -18,7 +24,7 @@ class PiPower5Addon(Addon):
 
     @log_error
     def __init__(self, *args, config=None, log=None, **kwargs):
-        super().__init__(*args, **kwargs)
+        super().__init__(*args, log=log, **kwargs)
 
         try:
             from pipower5.pipower5 import PiPower5
@@ -58,6 +64,18 @@ class PiPower5Addon(Addon):
             self.log.warning(f'PiPower5 shutdown_request not readable yet: {e}')
             self._last_shutdown_request = None
         self._was_input_plugged_in = self.pipower5.read_is_input_plugged_in()
+        self._email_from_app = self._in_app_email_mode()
+        self._last_event_messages = None
+        self._email_queue = None
+        self._email_thread = None
+        if self._email_from_app:
+            self._last_event_messages = self._read_event_messages()
+            self._email_queue = queue.Queue(maxsize=16)
+            self._email_thread = threading.Thread(
+                target=self._email_worker, name='pipower5-email', daemon=True)
+            self._email_thread.start()
+            self.log.info('PiPower5 in-app event email enabled '
+                          '(baseline %d events)' % len(self._last_event_messages or []))
         self._is_ready = True
 
     def _sync_email_from_cli(self):
@@ -197,11 +215,103 @@ class PiPower5Addon(Addon):
         data['device_name'] = self.device_info['name']
         self.event.publish('data_changed', data)
 
+    @staticmethod
+    def _in_app_email_mode():
+        """Containers have no host udev email rule; native installs do."""
+        return os.path.exists('/.dockerenv') or os.path.exists('/run/.containerenv')
+
+    def _read_event_messages(self):
+        try:
+            from pipower5.device import DEVICE_PATH
+            with open(os.path.join(DEVICE_PATH, 'events'), 'r') as f:
+                return parse_event_log(f.read())
+        except Exception as e:
+            self.log.debug(f'PiPower5 event log not readable: {e}')
+            return None
+
+    def _check_event_log_emails(self):
+        """Queue mail for any event appended to the driver log since last poll."""
+        if not self._email_from_app:
+            return
+        current = self._read_event_messages()
+        if current is None:
+            return
+        if self._last_event_messages is None:
+            self._last_event_messages = current
+            return
+        added = new_event_messages(self._last_event_messages, current)
+        self._last_event_messages = current
+        for message in added:
+            event = event_email_name(message)
+            if event is not None:
+                self._queue_event_email(event)
+
+    def _queue_event_email(self, event):
+        enabled = self._config.get('send_email_on') or []
+        if event not in enabled:
+            self.log.debug(f'send-email skipped for {event}: disabled by send_email_on')
+            return
+        if not (self._config.get('send_email_to') and self._config.get('smtp_server')
+                and self._config.get('smtp_email')):
+            self.log.debug(f'send-email skipped for {event}: SMTP is not configured')
+            return
+        if self._email_queue is None:
+            return
+        try:
+            self._email_queue.put_nowait(event)
+            self.log.info(f'send-email queued for event {event}')
+        except queue.Full:
+            self.log.error(f'send-email queue full, dropping {event}')
+
+    def _email_worker(self):
+        self.log.debug('PiPower5 event email worker started')
+        while True:
+            event = self._email_queue.get()
+            try:
+                if event is None:
+                    return
+                self._send_event_email(event)
+            except Exception as e:
+                self.log.error(f'send-email failed for {event}: {e}')
+            finally:
+                self._email_queue.task_done()
+
+    def _send_event_email(self, event):
+        """Send one event using the same template/data as `pipower5 send-email`."""
+        from pipower5.email_sender import EmailSender
+
+        board = self.pipower5
+        bat_cur = board.read_battery_current()
+        is_plugged = board.read_is_input_plugged_in()
+        is_charging = board.read_is_charging()
+        data = {
+            'device_name': 'PiPower5',
+            'battery_percentage': board.read_battery_percentage(),
+            'battery_voltage': f'{board.read_battery_voltage() / 1000:.1f}V',
+            'shutdown_percentage': board.read_shutdown_percentage(),
+            'battery_current_output': bat_cur,
+            'estimated_time': 'N/A',
+            'switch_time': time.strftime('%Y-%m-%d %H:%M:%S'),
+            'input_status': 'Plugged In' if is_plugged else 'Unplugged',
+            'charging_status': ('Charging' if is_charging
+                                else ('Not Charging' if is_plugged else 'N/A (on battery)')),
+        }
+        sender = EmailSender(dict(self._config), log=self.log)
+        result = sender.send_preset_email(event, data)
+        if result is True:
+            self.log.info(f'send-email: Email sent for event {event}')
+        else:
+            self.log.error(f'send-email: Failed to send email for event {event}: {result}')
+
     @log_error
     def _check_events(self):
-        """Lightweight event bridge: read driver state, publish pm_auto events.
-        Buzzer and email are handled by kernel driver + udev, not here."""
+        """Read driver state and publish pm_auto events.
+
+        The kernel buzzer is the driver's job. Email runs from udev on host
+        installs and from the driver event tail on container installs.
+        """
         try:
+            self._check_event_log_emails()
             shutdown_req = self.pipower5.read_shutdown_request()
             button_state = self.pipower5.read_power_btn()
             is_plugged = self.pipower5.read_is_input_plugged_in()
@@ -260,4 +370,8 @@ class PiPower5Addon(Addon):
 
     @log_error
     async def _stop(self):
-        pass
+        if self._email_queue is not None:
+            try:
+                self._email_queue.put_nowait(None)
+            except queue.Full:
+                pass

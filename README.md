@@ -66,6 +66,17 @@ SunFounder is a company focused on STEAM education with products like open sourc
 
 ## Troubleshooting
 
+### PiPower5 event emails inside containers
+
+Native installs trigger PiPower5 event emails from a udev rule. Containers
+(Umbrel, Home Assistant add-ons) do not run that rule, so `PiPower5Addon`
+tails `/sys/class/pipower5/pipower5/events` and sends the events enabled in
+`send_email_on` through the same `EmailSender` templates and SMTP settings.
+This covers `power_disconnected`, `power_restored`, `battery_activated`,
+`power_insufficient` and `low_battery`. Native installs keep the udev path, so
+an event is not mailed twice. A successful send is logged as
+`send-email: Email sent for event <name>`.
+
 ### RGB LEDs dark after the first boot
 
 The CH32V003 RGB LED controller can still be busy with its own LED refresh when
