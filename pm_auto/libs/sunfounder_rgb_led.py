@@ -126,6 +126,7 @@ class SunFounderRGBLED():
         """
         import time
         import random
+        last_error = None
         for attempt in range(3):
             try:
                 self.i2c.write_byte_data(self.Register.RED.value, self.color[0])
@@ -138,7 +139,10 @@ class SunFounderRGBLED():
                 time.sleep(0.005)
                 self.i2c.write_byte_data(self.Register.SPEED.value, self.speed)
                 return
-            except OSError:
+            except OSError as exc:
+                last_error = exc
                 if attempt < 2:
                     time.sleep(0.01 + random.uniform(0, 0.005))
-        raise
+        # Bare `raise` here is outside an exception handler and raises
+        # RuntimeError("No active exception to reraise"), hiding the I2C error.
+        raise last_error
