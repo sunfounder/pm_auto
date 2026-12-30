@@ -112,11 +112,12 @@ class PiPower5Addon(Addon):
                 self._config['shutdown_percentage'] = hw_shutdown
                 self.event.publish('config_changed', {'shutdown_percentage': hw_shutdown})
 
-            hw_buzzer_vol = self.pipower5.read_buzzer_volume()
-            cfg_buzzer_vol = self._config.get('pipower5_buzzer_volume')
-            if cfg_buzzer_vol is not None and hw_buzzer_vol != cfg_buzzer_vol:
-                self._config['pipower5_buzzer_volume'] = hw_buzzer_vol
-                self.event.publish('config_changed', {'pipower5_buzzer_volume': hw_buzzer_vol})
+            if self.pipower5.has_legacy_extras:
+                hw_buzzer_vol = self.pipower5.read_buzzer_volume()
+                cfg_buzzer_vol = self._config.get('pipower5_buzzer_volume')
+                if cfg_buzzer_vol is not None and hw_buzzer_vol != cfg_buzzer_vol:
+                    self._config['pipower5_buzzer_volume'] = hw_buzzer_vol
+                    self.event.publish('config_changed', {'pipower5_buzzer_volume': hw_buzzer_vol})
         except Exception as e:
             self.log.debug(f'Hardware→config sync skipped: {e}')
 
@@ -139,6 +140,8 @@ class PiPower5Addon(Addon):
 
     def _apply_buzz_on(self):
         """Sync pipower5_buzz_on config list to kernel driver bitmask."""
+        if not self.pipower5.has_legacy_extras:
+            return
         try:
             events = self._config.get("pipower5_buzz_on", [])
             self.pipower5.set_buzz_on(events)
@@ -146,7 +149,9 @@ class PiPower5Addon(Addon):
             self.log.debug(f"Failed to apply buzz_on: {e}")
 
     def play_pipower5_buzzer(self, event):
-        self.pipower5.buzz_sequence(event)
+        if not self.pipower5.has_legacy_extras:
+            return False
+        return self.pipower5.buzz_sequence(event)
 
     @log_error
     def power_failure_simulation(self, test_time=60):
@@ -166,7 +171,8 @@ class PiPower5Addon(Addon):
 
         if 'pipower5_buzzer_volume' in cfg:
             val = cfg['pipower5_buzzer_volume']
-            self.pipower5.set_buzzer_volume(val)
+            if self.pipower5.has_legacy_extras:
+                self.pipower5.set_buzzer_volume(val)
             patch['pipower5_buzzer_volume'] = val
 
         for key in self.EMAIL_KEYS + ('pipower5_buzz_on', 'pipower5_buzz_sequence'):
