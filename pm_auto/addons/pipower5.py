@@ -54,15 +54,13 @@ class PiPower5Addon(Addon):
 
         self._apply_buzz_on()
 
+        # The unified driver no longer exposes the MCU's private button/shutdown
+        # request registers.  Button input comes from the standard evdev node;
+        # shutdown notices are inferred from standard power_supply state.
         self._last_button_state = None
-        # Baseline the MCU's current shutdown_request: a request left over from
-        # the previous shutdown must not be replayed as a new one (with the
-        # Default-ON jumper, power re-applied -> boot -> immediate shutdown).
-        try:
-            self._last_shutdown_request = self.pipower5.read_shutdown_request()
-        except Exception as e:
-            self.log.warning(f'PiPower5 shutdown_request not readable yet: {e}')
-            self._last_shutdown_request = None
+        self._low_battery_shutdown = False
+        self._low_voltage_shutdown = False
+        self._input_listener = None
         self._was_input_plugged_in = self.pipower5.read_is_input_plugged_in()
         self._email_from_app = self._in_app_email_mode()
         self._last_event_messages = None
@@ -112,11 +110,12 @@ class PiPower5Addon(Addon):
                 self._config['shutdown_percentage'] = hw_shutdown
                 self.event.publish('config_changed', {'shutdown_percentage': hw_shutdown})
 
-            hw_buzzer_vol = self.pipower5.read_buzzer_volume()
-            cfg_buzzer_vol = self._config.get('pipower5_buzzer_volume')
-            if cfg_buzzer_vol is not None and hw_buzzer_vol != cfg_buzzer_vol:
-                self._config['pipower5_buzzer_volume'] = hw_buzzer_vol
-                self.event.publish('config_changed', {'pipower5_buzzer_volume': hw_buzzer_vol})
+            if self.pipower5.has_legacy_extras:
+                hw_buzzer_vol = self.pipower5.read_buzzer_volume()
+                cfg_buzzer_vol = self._config.get('pipower5_buzzer_volume')
+                if cfg_buzzer_vol is not None and hw_buzzer_vol != cfg_buzzer_vol:
+                    self._config['pipower5_buzzer_volume'] = hw_buzzer_vol
+                    self.event.publish('config_changed', {'pipower5_buzzer_volume': hw_buzzer_vol})
         except Exception as e:
             self.log.debug(f'Hardware→config sync skipped: {e}')
 
@@ -139,6 +138,8 @@ class PiPower5Addon(Addon):
 
     def _apply_buzz_on(self):
         """Sync pipower5_buzz_on config list to kernel driver bitmask."""
+        if not self.pipower5.has_legacy_extras:
+            return
         try:
             events = self._config.get("pipower5_buzz_on", [])
             self.pipower5.set_buzz_on(events)
@@ -146,7 +147,9 @@ class PiPower5Addon(Addon):
             self.log.debug(f"Failed to apply buzz_on: {e}")
 
     def play_pipower5_buzzer(self, event):
-        self.pipower5.buzz_sequence(event)
+        if not self.pipower5.has_legacy_extras:
+            return False
+        return self.pipower5.buzz_sequence(event)
 
     @log_error
     def power_failure_simulation(self, test_time=60):
@@ -166,7 +169,8 @@ class PiPower5Addon(Addon):
 
         if 'pipower5_buzzer_volume' in cfg:
             val = cfg['pipower5_buzzer_volume']
-            self.pipower5.set_buzzer_volume(val)
+            if self.pipower5.has_legacy_extras:
+                self.pipower5.set_buzzer_volume(val)
             patch['pipower5_buzzer_volume'] = val
 
         for key in self.EMAIL_KEYS + ('pipower5_buzz_on', 'pipower5_buzz_sequence'):
@@ -222,9 +226,8 @@ class PiPower5Addon(Addon):
 
     def _read_event_messages(self):
         try:
-            from pipower5.device import DEVICE_PATH
-            with open(os.path.join(DEVICE_PATH, 'events'), 'r') as f:
-                return parse_event_log(f.read())
+            from pipower5.backend import read_sysfs
+            return parse_event_log(read_sysfs('events'))
         except Exception as e:
             self.log.debug(f'PiPower5 event log not readable: {e}')
             return None
@@ -303,38 +306,51 @@ class PiPower5Addon(Addon):
         else:
             self.log.error(f'send-email: Failed to send email for event {event}: {result}')
 
+    def _on_pipower5_button(self, state):
+        """Publish the legacy PiPower5 button events consumed by pironman5 OLED."""
+        self.log.debug(f"PiPower5 input button state {state}")
+        mapping = {
+            1: 'pipower5_button_click',
+            2: 'pipower5_button_double_click',
+            3: 'pipower5_button_long_press',
+            4: 'pipower5_button_long_press_released',
+        }
+        event = mapping.get(state)
+        if event:
+            self.event.publish(event, state)
+
     @log_error
     def _check_events(self):
-        """Read driver state and publish pm_auto events.
+        """Read standard power_supply state and publish PiPower5 events.
 
-        The kernel buzzer is the driver's job. Email runs from udev on host
-        installs and from the driver event tail on container installs.
+        The legacy MCU shutdown_request register is intentionally hidden by the
+        unified driver.  Critical battery is judged from the standard capacity
+        and online state instead; the button comes from the input listener.
         """
         try:
             self._check_event_log_emails()
-            shutdown_req = self.pipower5.read_shutdown_request()
-            button_state = self.pipower5.read_power_btn()
             is_plugged = self.pipower5.read_is_input_plugged_in()
+            pct = self.pipower5.read_battery_percentage()
+            try:
+                threshold = self.pipower5.read_shutdown_percentage()
+            except Exception:
+                threshold = int(self._config.get('shutdown_percentage', 10))
 
-            if shutdown_req != self._last_shutdown_request:
-                self._last_shutdown_request = shutdown_req
-                if shutdown_req == 1:
-                    self.event.publish('pipower5_low_battery_shutdown', shutdown_req)
-                elif shutdown_req == 2:
-                    self.event.publish('pipower5_button_shutdown', shutdown_req)
-                elif shutdown_req == 3:
-                    self.event.publish('pipower5_low_voltage_shutdown', shutdown_req)
+            low_now = (not is_plugged) and pct <= threshold
+            if low_now and not self._low_battery_shutdown:
+                self.event.publish('pipower5_low_battery_shutdown', pct)
+            self._low_battery_shutdown = low_now
 
-            if button_state != self._last_button_state:
-                self._last_button_state = button_state
-                if button_state == 1:
-                    self.event.publish('pipower5_button_click', button_state)
-                elif button_state == 2:
-                    self.event.publish('pipower5_button_double_click', button_state)
-                elif button_state == 3:
-                    self.event.publish('pipower5_button_long_press', button_state)
-                elif button_state == 4:
-                    self.event.publish('pipower5_button_long_press_released', button_state)
+            low_voltage_now = False
+            try:
+                voltage = self.pipower5.read_battery_voltage()
+                # Same 6.0 V floor the MCU/driver use as the 0 % point.
+                low_voltage_now = (not is_plugged) and voltage <= 6000
+            except Exception:
+                pass
+            if low_voltage_now and not self._low_voltage_shutdown:
+                self.event.publish('pipower5_low_voltage_shutdown', voltage)
+            self._low_voltage_shutdown = low_voltage_now
 
             if is_plugged != self._was_input_plugged_in:
                 self._was_input_plugged_in = is_plugged
@@ -342,7 +358,6 @@ class PiPower5Addon(Addon):
                     self.event.publish('pipower5_input_plugged_in', is_plugged)
                 else:
                     self.event.publish('pipower5_input_unplugged', is_plugged)
-
         except Exception as e:
             self.log.debug(f'Event check failed: {e}')
 
@@ -366,10 +381,16 @@ class PiPower5Addon(Addon):
 
     @log_error
     async def _start(self):
-        pass
+        from pm_auto.libs.pipower5_input import PiPower5InputListener
+        self._input_listener = PiPower5InputListener(
+            self._on_pipower5_button, log=self.log)
+        self._input_listener.start()
 
     @log_error
     async def _stop(self):
+        if self._input_listener is not None:
+            self._input_listener.stop()
+            self._input_listener = None
         if self._email_queue is not None:
             try:
                 self._email_queue.put_nowait(None)
